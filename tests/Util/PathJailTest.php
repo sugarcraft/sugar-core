@@ -686,4 +686,127 @@ final class PathJailTest extends TestCase
     {
         $this->assertSame($expected, PathJail::windowsLexical($root, $path));
     }
+
+    // -------------------------------------------------------- containsLink()
+    //
+    // The link-presence oracle walks the RAW prefix chain with is_link() and
+    // never realpath()s, so it answers for paths whose tail does not exist yet
+    // — the shape within()/below() cannot see. TRUE is the refusal here.
+
+    public function testContainsLinkDetectsALinkInTheAncestorChain(): void
+    {
+        // The E-81b shape: linkdir is a directory link under the root, and the
+        // caller addresses a file beneath it. A write would land in realdir,
+        // wherever the link points, so the chain must refuse.
+        mkdir($this->root . '/realdir', 0700);
+        $this->link($this->root . '/realdir', $this->root . '/linkdir');
+
+        $this->assertTrue(
+            PathJail::containsLink($this->root . '/linkdir/sub/file.txt', $this->root),
+            'a link one level under the root must be seen even though sub/ does not exist',
+        );
+    }
+
+    public function testContainsLinkIsTrueForADeeplyMissingTailUnderALink(): void
+    {
+        // The walk stops refusing at the first link, so nothing below it needs
+        // to exist: an unbounded missing tail under a link is still a refusal.
+        $this->link($this->root . '/realdir', $this->root . '/linkdir');
+
+        $this->assertTrue(
+            PathJail::containsLink($this->root . '/linkdir/deep/er/missing.txt', $this->root),
+        );
+    }
+
+    public function testContainsLinkIsFalseForAPlainExistingChain(): void
+    {
+        // No link anywhere: root, sub/ and deep.txt are all real. The oracle
+        // must say false so it never shadows a legitimate in-root write.
+        $this->assertFalse(
+            PathJail::containsLink($this->root . '/sub/deep.txt', $this->root),
+        );
+    }
+
+    public function testContainsLinkIsFalseForAMissingNonLinkTail(): void
+    {
+        // Determinism without resolution: a deep missing tail under only real
+        // directories is not a link, so the walk completes and answers false.
+        $this->assertFalse(
+            PathJail::containsLink($this->root . '/sub/no/never/created.txt', $this->root),
+        );
+    }
+
+    public function testContainsLinkIsTrueWhenTheLeafItselfIsALink(): void
+    {
+        $this->link($this->outside . '/secret.txt', $this->root . '/escape.txt');
+
+        $this->assertTrue(PathJail::containsLink($this->root . '/escape.txt', $this->root));
+    }
+
+    public function testContainsLinkIsTrueForADanglingLeafLinkThatRealpathCannotSee(): void
+    {
+        // Contrast with within()/below(): realpath() cannot resolve a dangling
+        // link so they answer false and the write proceeds. The oracle sees the
+        // link itself and refuses, which is the whole reason it exists.
+        $this->link($this->root . '/not-yet.txt', $this->root . '/dangling.txt');
+
+        $this->assertFalse(PathJail::within($this->root . '/dangling.txt', $this->root));
+        $this->assertTrue(PathJail::containsLink($this->root . '/dangling.txt', $this->root));
+    }
+
+    public function testContainsLinkIsTrueWhenTheRootItselfIsALink(): void
+    {
+        // An escaped root invalidates every claim made below it, so the walk
+        // begins at the root and refuses a linked one outright — even when the
+        // addressed path itself is plain.
+        mkdir($this->root . '/realdir', 0700);
+        $this->link($this->root . '/realdir', $this->base . '/linkroot');
+
+        $this->assertTrue(
+            PathJail::containsLink($this->base . '/linkroot/inside.txt', $this->base . '/linkroot'),
+            'a root that is itself a link makes everything under it untrustworthy',
+        );
+    }
+
+    public function testContainsLinkIsFalseWhenTheRootIsCanonicalAndPlain(): void
+    {
+        // The every-day posture of the FS-backed methods, which hand the oracle
+        // a realpath()ed root: the root arm then answers false.
+        $this->assertFalse(PathJail::containsLink($this->root . '/inside.txt', $this->root));
+    }
+
+    public function testContainsLinkRefusesAPathShorterThanItsRoot(): void
+    {
+        // A path that does not sit at or below the root has no chain to walk;
+        // refusal (true) is the answer, and containment stays resolve()'s job.
+        $this->assertTrue(PathJail::containsLink($this->base, $this->root));
+    }
+
+    public function testContainsLinkRefusesARelativeSpellingUnderAnAbsoluteRoot(): void
+    {
+        // The oracle speaks only canonical paths. A relative name is not at or
+        // below an absolute root, so it is refused rather than guessed against
+        // whatever the working directory happens to be.
+        $this->assertTrue(PathJail::containsLink('inside.txt', $this->root));
+        $this->assertTrue(PathJail::containsLink('./inside.txt', $this->root));
+    }
+
+    public function testContainsLinkAcceptsATrailingSlashOnTheRootWithoutFollowingIt(): void
+    {
+        // The anchor is rtrim()ed before is_link() because a trailing slash
+        // makes the kernel FOLLOW a link; passing root+'/' must reach the same
+        // plain verdict, not a spurious pass-through.
+        $this->assertFalse(PathJail::containsLink($this->root . '/sub', $this->root . '/'));
+    }
+
+    public function testContainsLinkRefusesUnusableInputWithoutThrowing(): void
+    {
+        // Empty path, empty root and a NUL byte are the same unusable pair every
+        // other method refuses; here the refusal is TRUE, and is_link() never
+        // sees them so there is nothing to throw on.
+        $this->assertTrue(PathJail::containsLink('', $this->root));
+        $this->assertTrue(PathJail::containsLink($this->root, ''));
+        $this->assertTrue(PathJail::containsLink("\0", $this->root));
+        $this->assertTrue(PathJail::containsLink("{$this->root}/inside.txt\0", $this->root));
+    }
 }

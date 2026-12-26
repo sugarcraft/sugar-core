@@ -67,6 +67,19 @@ namespace SugarCraft\Core\Util;
  * not count there: a repository linking its workflows directory onto its own
  * checkout root would expose every untracked file in the working tree.
  *
+ * ## The link-presence oracle (E-81b)
+ *
+ * {@see containsLink()} answers a question the realpath-based judges cannot:
+ * whether the RAW chain from a root down to a path passes through a symbolic
+ * link, including the root and the leaf, and including chains whose tail does
+ * not exist yet. within() and below() resolve first, so a missing path — or a
+ * link whose target is missing — simply answers false and the ask proceeds.
+ * A caller about to create or write under an address needs the link question
+ * on the raw spelling BEFORE any resolution, which is why phpdup's report
+ * writers and cache stores each hand-roll an unconditional is_link() arm.
+ * Unlike every method above, this one returns a plain bool whose TRUE is the
+ * refusal; it never resolves anything and never touches containment.
+ *
  * ## Platform separators
  *
  * Containment compares canonical paths against the platform separator
@@ -302,6 +315,82 @@ final class PathJail
     public static function below(string $path, string $boundary): bool
     {
         return self::compare($path, $boundary, exactCounts: false);
+    }
+
+    /**
+     * Whether the RAW chain from $root down to $path passes through a symbolic
+     * link — checking $root itself, every intermediate directory, and the leaf
+     * — without realpath() and without any part of the chain needing to exist.
+     *
+     * This is the link-presence question behind the write-side and cache-side
+     * admissions phpdup spells as unconditional is_link() arms (E-81b): a
+     * report file about to be placed, or a cache directory about to be trusted,
+     * must refuse when ANY prefix routes through a link its owner never made,
+     * not just when the addressed name itself is one. A missing component is
+     * not a link, so the walk keeps going: the answer for a path that does not
+     * exist yet is the same walk over the parts that do, and it never throws.
+     *
+     * Every refusal here answers TRUE, because TRUE is this predicate's "do
+     * not touch":
+     *
+     *   - an empty path, an empty root, or a NUL byte (the same unusable pair
+     *     every other method refuses before any filesystem call);
+     *   - any Windows run, where the raw walk has no tested drive-aware form —
+     *     the identical law that refuses {@see resolveForCreate()} there;
+     *   - a $path not lexically at-or-below $root by the class's
+     *     `/`-boundary law ({@see insideBeneath()}): a path shorter than the
+     *     root, a sibling sharing its prefix, or a relative spelling under an
+     *     absolute root. Outside the jail there is no chain to walk, and the
+     *     walk is not the containment question anyway — {@see resolve()} and
+     *     {@see confine()} still own that.
+     *
+     * A LINKED ROOT ANSWERS TRUE. The walk begins at the root; if the root is
+     * itself a link, it points somewhere else and every claim made below it is
+     * void, so vouching for a child of an escaped root is the one shape this
+     * oracle must never bless. A caller whose root is already realpath()ed
+     * (every FS-backed method here hands it one) sees this arm answer false.
+     *
+     * The names `.` and `..` are walked as spelled — neither can ever be a
+     * symlink, and lstat()ing each raw prefix in order is exactly the
+     * component-by-component walk the kernel itself performs. A hard link
+     * inside the root stays invisible here, as everywhere in this class.
+     */
+    public static function containsLink(string $path, string $root): bool
+    {
+        if (self::unusable($root, $path)) {
+            return true;
+        }
+
+        if (!self::lexicalWalkSupported(DIRECTORY_SEPARATOR)) {
+            return true;
+        }
+
+        // The anchor spelling is what gets lstat()'d: a trailing slash makes
+        // the kernel FOLLOW a link instead of exposing it, so is_link('/ws/')
+        // is false for a linked /ws. Every prefix below is built slash-free.
+        $anchor = rtrim($root, DIRECTORY_SEPARATOR);
+
+        if (!self::insideBeneath($path, $anchor, DIRECTORY_SEPARATOR)) {
+            return true;
+        }
+
+        if ($anchor !== '' && is_link($anchor)) {
+            return true;
+        }
+
+        $prefix = $anchor;
+        $tail = $path === $anchor ? '' : substr($path, strlen($anchor) + 1);
+        foreach (explode(DIRECTORY_SEPARATOR, $tail) as $segment) {
+            if ($segment === '') {
+                continue; // `//` names the same directory; a slash-ending prefix would follow, not test
+            }
+            $prefix .= DIRECTORY_SEPARATOR . $segment;
+            if (is_link($prefix)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
